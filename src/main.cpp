@@ -1,119 +1,189 @@
-// Librerias I2C para controlar el mpu6050
-// la libreria MPU6050.h necesita I2Cdev.h, I2Cdev.h necesita Wire.h
-#include "Arduino.h"
-#include "I2Cdev.h"
-#include "MPU6050.h"
-#include "Wire.h"
+/*offsets: 4998 -5016 9842 -43 65 37
+// Tema 3 Conjunto 2
+1) Toma una muestra cada 10 ms de un LDR conectado y
+ajusta el brillo del LED en consecuencia. (menos luz
+ambiental à más luz del led)
+2) Envía las lecturas del sensor a la consola serie USB cada
+segundo en modo non-blocking.
+3) Si el nivel de luz es demasiado bajo (menos de 512 ADC de
+lectura) y hay movimiento (desde el módulo MPU), active un
+mensaje de alarma a través del serial.
+La resistencia LDR que usamos en el laboratorio es cercana a cero
+cuando hay plena luz y hasta 10 MOhm cuando está en total oscuridad.
+*/
 
-// La dirección del MPU6050 puede ser 0x68 o 0x69, dependiendo
-// del estado de AD0. Si no se especifica, 0x68 estará implicito
+#include <Arduino.h>
+#include <Wire.h> //bus I2C q usa el MPU
+#include <Ticker.h>
+#include "I2Cdev.h" //librerias del MPU
+#include "MPU6050.h"  //librerias del MPU
+
+
+const uint8_t PIN_LDR = A0;
+const uint8_t PIN_LED = 2; 
+const uint8_t PIN_SDA = D2; //linea de datos I2C comunicacion de registros y datos movimiento
+const uint8_t PIN_SCL = D1; //linea de reloj con esto mpu sabe cuando leer y escribir
+
+const uint32_t PERIODO_MUESTREO_MS = 10;
+const uint32_t PERIODO_ENVIO_MS    = 1000;
+
+const int ADC_MAX = 1023; //tiene 10 bits posibles = 1024 valores posibles para convertir la luz
+const int PWM_MAX = 1023; //brillo del led maximo
+const int UMBRAL_LUZ = 512; //poca luz si es mas bajo
+
+const long UMBRAL_ACEL = 1500; //umbral de aceleracion MPU
+const long UMBRAL_GIRO = 1000; //umbral de giro MPU
+
+
+enum Estado { ESPERA, MUESTREO_LUZ, MUESTREO_MOVIMIENTO, ALARMA, ENVIO };
+Estado estadoActual = ESPERA;
+
+
+Ticker tickerMuestreo;
+Ticker tickerEnvio;
+
+volatile bool tocaMuestrear = false;
+volatile bool tocaEnviar    = false;
+
+//funciones de rutna q ejecutan  cda 10 y cada 1000
+void isrMuestreo() { tocaMuestrear = true; }
+void isrEnvio()    { tocaEnviar = true; }
+
+// declaracion sensor con variables para el arranque
 MPU6050 sensor;
+int luz = 0;
+int brillo = 0;
+int16_t axAnt = 0, ayAnt = 0, azAnt = 0;
+bool hayReferencia = false;
+bool alarmaPendiente = false;
+bool alarmaPermitida = true;
 
-// Valores RAW (sin procesar) del acelerometro y giroscopio en los ejes x,y,z
-// int16_t (16 bits): en el ESP8266 un int ocupa 32 bits y la librería espera 16
-int16_t ax, ay, az;
-int16_t gx, gy, gz;
 
-//Variables usadas por el filtro pasa bajos
-long f_ax, f_ay, f_az;
-int p_ax, p_ay, p_az;
-long f_gx, f_gy, f_gz;
-int p_gx, p_gy, p_gz;
-int counter = 0;
+//envia mensaje al Serial solamente si coje en el buffer (para todos los casos de luz, no luz, alarma...)
+bool enviarSinBloquear(const char *texto) {
+  size_t n = strlen(texto);
+  if ((size_t)Serial.availableForWrite() < n)
+    return false;
+  Serial.write(texto, n);
+  return true;
+}
 
-//Valor de los offsets
-int ax_o, ay_o, az_o;
-int gx_o, gy_o, gz_o;
+
+
+//decide que se hace 
+void manejarEspera() {
+  if (tocaMuestrear) {
+    tocaMuestrear = false;
+    estadoActual = MUESTREO_LUZ;
+  } else if (alarmaPendiente) {
+    estadoActual = ALARMA;
+  } else if (tocaEnviar) {
+    estadoActual = ENVIO;
+  }
+}
+
+//Apartado 1
+//Leer el LDR y ajustar LED dependiendo luz
+void manejarMuestreoLuz() {
+  int lectura = analogRead(PIN_LDR); //lee tension de A0 0-1023
+  luz = constrain(lectura, 0, ADC_MAX); //fuerza el rango por si acaso
+  brillo = map(luz, 0, ADC_MAX, PWM_MAX, 0); //si hay mucho brillo LDR entonces brillo 0 en LED (se pone el inverso)
+  analogWrite(PIN_LED, PWM_MAX - brillo);  //iluminamos el led se resta porq led placa es contra mas alto mas bajo
+  estadoActual = MUESTREO_MOVIMIENTO;
+}
+
+//Leer MPU6050 y ver q condicion tenemos
+void manejarMuestreoMovimiento() {
+  //variables para guardar la medida de cada eje a=aceleracion y g= giro
+  int16_t ax, ay, az, gx, gy, gz;
+  sensor.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+
+  //calcula cuanto cambia la aceleracion 
+  long cambioAcel = labs((long)ax - axAnt) + labs((long)ay - ayAnt) + labs((long)az - azAnt);
+ 
+  //suma valores absolutos ed cada eje no se compara porq no hace falta porq ya mide una velocidad
+  long giro = labs((long)gx) + labs((long)gy) + labs((long)gz);
+
+  //actualizamos los antiguos
+  axAnt = ax;
+  ayAnt = ay;
+  azAnt = az;
+  
+  //decide si hay movimieno
+  bool movimiento = hayReferencia && (cambioAcel > UMBRAL_ACEL || giro > UMBRAL_GIRO);
+  hayReferencia = true; //ya hay una muestra anterior para comparar
+
+  //ver si cumple condicion de alarma con poca luz
+  if (luz < UMBRAL_LUZ && movimiento && alarmaPermitida) {
+    //para q no pase a otro bucle sino q sepa q tiene q dar la alarma
+    alarmaPendiente = true;
+    alarmaPermitida = false;
+  }
+  estadoActual = alarmaPendiente ? ALARMA : ESPERA;
+}
+
+
+//mensaje alarma 
+void manejarAlarma() {
+  char msg[64];
+  snprintf(msg, sizeof(msg), "*** ALARMA: movimiento con poca luz (ADC=%d) ***\r\n", luz);
+  if (enviarSinBloquear(msg)){
+    alarmaPendiente = false;
+  }
+  estadoActual = ESPERA;
+}
+
+
+//lectura del LDR y mostrar en Serial monitor
+void manejarEnvio() {
+  char msg[48];
+  snprintf(msg, sizeof(msg), "Luz: %4d ADC | LED: %3d %%\r\n", luz, brillo * 100 / PWM_MAX);
+  if (enviarSinBloquear(msg)) {
+    tocaEnviar = false;
+    alarmaPermitida = true;
+  }
+  estadoActual = ESPERA;
+}
 
 void setup() {
-  Serial.begin(115200);   //Iniciando puerto serial (igual que monitor_speed)
-  Wire.begin();           //Iniciando I2C (SDA = D2, SCL = D1)
-  sensor.initialize();    //Iniciando el sensor
+  Serial.begin(115200);
 
-  if (sensor.testConnection()) Serial.println("Sensor iniciado correctamente");
-  else Serial.println("Error al iniciar el sensor");
+  analogWriteRange(PWM_MAX); //rango de escritura 0-1023
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, HIGH); //led apagafo
 
-  // Leer los offsets anteriores
-  ax_o = sensor.getXAccelOffset();
-  ay_o = sensor.getYAccelOffset();
-  az_o = sensor.getZAccelOffset();
-  gx_o = sensor.getXGyroOffset();
-  gy_o = sensor.getYGyroOffset();
-  gz_o = sensor.getZGyroOffset();
+  Wire.begin(PIN_SDA, PIN_SCL); //Comunicacion I2C
+  sensor.initialize(); //inicializamos sensor MPU6050
 
-  Serial.println("Offsets:");
-  Serial.print(ax_o); Serial.print("\t");
-  Serial.print(ay_o); Serial.print("\t");
-  Serial.print(az_o); Serial.print("\t");
-  Serial.print(gx_o); Serial.print("\t");
-  Serial.print(gy_o); Serial.print("\t");
-  Serial.print(gz_o); Serial.print("\t");
-  Serial.println("\n\nEnvie cualquier caracter para empezar la calibracion\n\n");
-  // Espera un caracter para empezar a calibrar
-  while (true) { if (Serial.available()) break; }
-  Serial.println("Calibrando, no mover IMU");
+  //offsets del MPU6050
+  sensor.setXAccelOffset(4998);
+  sensor.setYAccelOffset(-5014);
+  sensor.setZAccelOffset(9844);
+  sensor.setXGyroOffset(-43);
+  sensor.setYGyroOffset(64);
+  sensor.setZGyroOffset(38);
+
+  //declaracion de las funciones q interrumpen y cuando se ejecutan
+  tickerMuestreo.attach_ms(PERIODO_MUESTREO_MS, isrMuestreo);
+  tickerEnvio.attach_ms(PERIODO_ENVIO_MS, isrEnvio);
 }
 
 void loop() {
-  // Leer las aceleraciones y velocidades angulares
-  sensor.getAcceleration(&ax, &ay, &az);
-  sensor.getRotation(&gx, &gy, &gz);
-
-  // Filtrar las lecturas
-  f_ax = f_ax - (f_ax >> 5) + ax;
-  p_ax = f_ax >> 5;
-
-  f_ay = f_ay - (f_ay >> 5) + ay;
-  p_ay = f_ay >> 5;
-
-  f_az = f_az - (f_az >> 5) + az;
-  p_az = f_az >> 5;
-
-  f_gx = f_gx - (f_gx >> 3) + gx;
-  p_gx = f_gx >> 3;
-
-  f_gy = f_gy - (f_gy >> 3) + gy;
-  p_gy = f_gy >> 3;
-
-  f_gz = f_gz - (f_gz >> 3) + gz;
-  p_gz = f_gz >> 3;
-
-  //Cada 100 lecturas corregir el offset
-  if (counter == 100) {
-    //Mostrar las lecturas separadas por un [tab]
-    Serial.print("promedio:"); Serial.print("\t");
-    Serial.print(p_ax); Serial.print("\t");
-    Serial.print(p_ay); Serial.print("\t");
-    Serial.print(p_az); Serial.print("\t");
-    Serial.print(p_gx); Serial.print("\t");
-    Serial.print(p_gy); Serial.print("\t");
-    Serial.println(p_gz);
-
-    //Calibrar el acelerometro a 1g en el eje z (ajustar el offset)
-    if (p_ax > 0) ax_o--;
-    else { ax_o++; }
-    if (p_ay > 0) ay_o--;
-    else { ay_o++; }
-    if (p_az - 16384 > 0) az_o--;
-    else { az_o++; }
-
-    sensor.setXAccelOffset(ax_o);
-    sensor.setYAccelOffset(ay_o);
-    sensor.setZAccelOffset(az_o);
-
-    //Calibrar el giroscopio a 0º/s en todos los ejes (ajustar el offset)
-    if (p_gx > 0) gx_o--;
-    else { gx_o++; }
-    if (p_gy > 0) gy_o--;
-    else { gy_o++; }
-    if (p_gz > 0) gz_o--;
-    else { gz_o++; }
-
-    sensor.setXGyroOffset(gx_o);
-    sensor.setYGyroOffset(gy_o);
-    sensor.setZGyroOffset(gz_o);
-
-    counter = 0;
+  switch (estadoActual) {
+    case ESPERA:
+      manejarEspera();
+      break;
+    case MUESTREO_LUZ:
+      manejarMuestreoLuz();
+      break;
+    case MUESTREO_MOVIMIENTO:
+      manejarMuestreoMovimiento();
+      break;
+    case ALARMA:
+      manejarAlarma();
+      break;
+    case ENVIO:
+      manejarEnvio();
+      break;
   }
-  counter++;
 }
